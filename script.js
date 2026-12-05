@@ -282,7 +282,7 @@ const state = {
   isAnimating: false,
   isGameOver: false,
 
-players: [],
+  players: [],
   boss: null,
   playerDeck: [],
   playerDiscard: [],
@@ -313,6 +313,16 @@ const mp = {
 };
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+function addLog(message) {
+  const logEl = document.getElementById("battle-log");
+  if (!logEl) return;
+  const item = document.createElement("div");
+  item.className = "log-entry";
+  item.textContent = message;
+  logEl.prepend(item);
+  logEl.scrollTop = 0;
+}
 
 // =========================================================
 // 3. Firebase 同期ヘルパー
@@ -464,6 +474,7 @@ function applyRemoteGameState(remote) {
   state.turn = Number(remote.turn ?? 1);
   state.phase = remote.phase || "player";
   state.activePlayerIndex = Number(remote.activePlayerIndex ?? 0);
+  state.selectedCardIndex = null;
   state.usedSpecialRedraw = Boolean(remote.usedSpecialRedraw);
   state.isGameOver = Boolean(remote.isGameOver);
   state.players = normalizePlayersArray(remote.players);
@@ -492,7 +503,7 @@ function applyRemoteGameState(remote) {
     });
   }
 
-if (remote.lastAttackFlash && Array.isArray(remote.lastAttackFlash.cells)) {
+  if (remote.lastAttackFlash && Array.isArray(remote.lastAttackFlash.cells)) {
     const flashId = remote.lastAttackFlash.id;
     const seType = remote.lastAttackFlash.seType;
     state.lastAttackFlash = remote.lastAttackFlash;
@@ -714,9 +725,7 @@ async function processActionQueueAsHost(actionsObj) {
 
         await executePlayerCard(player, cardIdx, tx, ty, healTarget, true);
         await syncGameStateToFirebase();
-      }
-
-      else if (act.type === "discard_card") {
+      } else if (act.type === "discard_card") {
         const card = player.hand[act.cardIndex];
         if (!card) continue;
         const discarded = player.hand.splice(act.cardIndex, 1)[0];
@@ -896,7 +905,7 @@ function bindEvents() {
     state.isDragging = false;
   });
 
-document.getElementById("game-board").addEventListener("click", (e) => {
+  document.getElementById("game-board").addEventListener("click", (e) => {
     if (state.isAnimating || state.isGameOver) return;
     const cell = e.target.closest(".cell");
     if (!cell) return;
@@ -1181,10 +1190,6 @@ function getBoardRotationDeg() {
   return 0;
 }
 
-// 時計回りに deg 回転させたときの座標変換:
-// +90度: (x, y) -> (-y, x)
-// -90度: (x, y) -> (y, -x)
-// 180度: (x, y) -> (-x, -y)
 function rotatePointCW(x, y, deg) {
   const norm = ((deg % 360) + 360) % 360;
   if (norm === 90) return [-y, x];
@@ -1193,8 +1198,6 @@ function rotatePointCW(x, y, deg) {
   return [x, y];
 }
 
-// カード内の5x5マス図は「画面上の見た目（横＝左右、縦＝上下）」をそのまま表示する
-// （盤面が回転していても、プレイヤーにとっての「横」「縦」は画面上の横・縦と一致させる）
 function getCardDisplayOffsets(offsets, isBossCard = false) {
   if (!Array.isArray(offsets)) return [];
   const limit = isBossCard ? 3 : 2;
@@ -1211,29 +1214,8 @@ function getCardDisplayOffsets(offsets, isBossCard = false) {
   return result;
 }
 
-// 画面上のオフセット (sx, sy) を、現在の盤面回転角度 deg に合わせた盤面上の (bx, by) に変換する
-// 例: 盤面が時計回り +90deg 回転しているとき:
-//   画面上の右 (sx = +1, sy = 0)  -> 盤面上の下 (bx = 0, by = +1)
-//   画面上の左 (sx = -1, sy = 0)  -> 盤面上の下/上は回転方向によるため rotatePointCW(sx, sy, deg) で算出
 function screenOffsetToBoardOffset(sx, sy, deg) {
   return rotatePointCW(sx, sy, deg);
-}
-
-// カード図（画面上のオフセット sx, sy）を実際の盤面オフセット (bx, by) に変換する
-function getBoardAlignedOffsetsForPlayer(player, card) {
-  const baseOffsets = getModifiedOffsets(player, card);
-  const rot = getBoardRotationDeg();
-  const norm = ((rot % 360) + 360) % 360;
-  if (norm === 0) return baseOffsets;
-
-  const converted = [];
-  baseOffsets.forEach(([sx, sy]) => {
-    const [bx, by] = screenOffsetToBoardOffset(sx, sy, norm);
-    if (!converted.some(([ox, oy]) => ox === bx && oy === by)) {
-      converted.push([bx, by]);
-    }
-  });
-  return converted;
 }
 
 function getEffectiveAtk(player) {
@@ -1393,12 +1375,20 @@ function getModifiedOffsets(player, card) {
   return offsets;
 }
 
-// カード図（画面上のオフセット sx, sy）を実際の盤面オフセット (bx, by) に変換する
 function getBoardAlignedOffsetsForPlayer(player, card) {
   const baseOffsets = getModifiedOffsets(player, card);
   const rot = getBoardRotationDeg();
-  if (rot === 0) return baseOffsets;
-  return baseOffsets.map(([sx, sy]) => screenOffsetToBoardOffset(sx, sy, rot));
+  const norm = ((rot % 360) + 360) % 360;
+  if (norm === 0) return baseOffsets;
+
+  const converted = [];
+  baseOffsets.forEach(([sx, sy]) => {
+    const [bx, by] = screenOffsetToBoardOffset(sx, sy, norm);
+    if (!converted.some(([ox, oy]) => ox === bx && oy === by)) {
+      converted.push([bx, by]);
+    }
+  });
+  return converted;
 }
 
 function getBlockedMoveCellsByPlayer(player, card) {
@@ -1535,7 +1525,7 @@ async function discardSelectedCard() {
   }
 }
 
-  async function handleCellClick(x, y) {
+async function handleCellClick(x, y) {
   if (state.isGameOver) return;
   if (state.isAnimating) {
     console.warn("handleCellClick blocked: isAnimating is true");
@@ -1609,7 +1599,7 @@ async function executePlayerCard(player, cardIndex, targetX, targetY, healTarget
   state.selectedCardIndex = null;
   renderAll();
 
-try {
+  try {
     if (card.type === "move") {
       const nextX = Number(targetX);
       const nextY = Number(targetY);
@@ -1646,29 +1636,19 @@ try {
       await sleep(420);
     }
 
-applySpecialRandomEffect(player);
+    applySpecialRandomEffect(player);
   } catch (err) {
     console.error("executePlayerCard error:", err);
   } finally {
     state.isAnimating = false;
   }
 
-renderAll();
+  renderAll();
   if (!skipGameOverModal) {
     checkGameOver();
   } else if (state.boss && (state.boss.hp <= 0 || state.players.every(p => p.hp <= 0))) {
     state.isGameOver = true;
   }
-}
-
-function addLog(message) {
-  const logEl = document.getElementById("battle-log");
-  if (!logEl) return;
-  const item = document.createElement("div");
-  item.className = "log-entry";
-  item.textContent = message;
-  logEl.prepend(item);
-  logEl.scrollTop = 0;
 }
 
 async function useSpecialRedraw() {
@@ -1811,7 +1791,7 @@ async function runAllyCpuTurn(ally) {
       }
     }
 
-const atkActor = state.players[state.activePlayerIndex] || currentActor;
+    const atkActor = state.players[state.activePlayerIndex] || currentActor;
     const atkIdx = atkActor.hand.findIndex(c => {
       if (!c || c.type !== "attack") return false;
       return getValidTargetCells(atkActor, c).some(cell => isBossCell(cell.x, cell.y));
@@ -1940,7 +1920,7 @@ async function runBossTurn() {
         );
       });
 
-if (atkIdx !== -1) {
+      if (atkIdx !== -1) {
         const card = normalizeCardData(state.boss.hand.splice(atkIdx, 1)[0]);
         if (card) {
           state.bossDiscard.push(card);
@@ -2096,8 +2076,9 @@ async function triggerBossDoomSkill(alivePlayers) {
       }
     }
     const flashId = `flash_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    state.lastAttackFlash = { id: flashId, seType: "enemyAttack", cells: crossCells };
+    state.lastAttackFlash = { id: flashId, seType: "enemyAttack", cells: allCells };
     state.lastAppliedFlashId = flashId;
+    playSe("enemyAttack");
     triggerAttackFlash(allCells);
     alivePlayers.forEach(p => {
       p.hp = Math.max(0, p.hp - 10);
@@ -2130,6 +2111,7 @@ async function triggerBossDoomSkill(alivePlayers) {
     const flashId = `flash_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     state.lastAttackFlash = { id: flashId, seType: "enemyAttack", cells: crossCells };
     state.lastAppliedFlashId = flashId;
+    playSe("enemyAttack");
     triggerAttackFlash(crossCells);
     alivePlayers.forEach(p => {
       if (Math.abs(p.x - state.boss.x) <= 1 || Math.abs(p.y - state.boss.y) <= 1) {
@@ -2196,9 +2178,10 @@ function renderHeader() {
     : `TURN ${state.turn} - ボスのターン${seatLabel}`;
   document.getElementById("turn-indicator").textContent = turnText;
 
-  const remain = state.boss.doomInterval - (state.turn % state.boss.doomInterval);
+  const mod = state.turn % state.boss.doomInterval;
+  const remain = mod === 0 ? 0 : state.boss.doomInterval - mod;
   document.getElementById("boss-doom-counter").textContent =
-    remain === state.boss.doomInterval ? "大技発動ターン！" : `大技まで: ${remain}ターン`;
+    remain === 0 ? "大技発動ターン！" : `大技まで: ${remain}ターン`;
 }
 
 function renderEnemyHandInto(container) {
@@ -2322,12 +2305,11 @@ function renderPerspectiveLayout() {
     return;
   }
 
-if (state.multiSeatIndex === 0) {
+  if (state.multiSeatIndex === 0) {
     renderHeaderTopHand("ボスの手札 (公開中):", state.boss.hand, null, true);
     renderAllyBlockInto(leftPanel, p3, "P3: ");
     renderAllyBlockInto(rightPanel, p2, "P2: ");
   } else if (state.multiSeatIndex === 1) {
-    // プレイヤー2（東）視点：対面(P3)の手札・ステータスをヘッダー右上へ、ボス手札は右パネルに縦表示
     if (p3) {
       renderHeaderTopHand(`対面 (${p3.name}) の手札 (公開中):`, p3.hand, p3, false);
     } else {
@@ -2337,7 +2319,6 @@ if (state.multiSeatIndex === 0) {
     renderAllyBlockInto(leftPanel, p1, "P1(西): ");
     renderEnemyHandInto(rightPanel);
   } else {
-    // プレイヤー3（西）視点：対面(P2)の手札・ステータスをヘッダー右上へ、ボス手札は左パネルに縦表示
     if (p2) {
       renderHeaderTopHand(`対面 (${p2.name}) の手札 (公開中):`, p2.hand, p2, false);
     } else {
@@ -2567,14 +2548,6 @@ function updateBoardTransform() {
   if (rotator) {
     rotator.style.transform = `rotate(${getBoardRotationDeg()}deg)`;
   }
-}
-
-function addLog(message) {
-  const logEl = document.getElementById("battle-log");
-  const item = document.createElement("div");
-  item.className = "log-entry";
-  item.textContent = message;
-  logEl.prepend(item);
 }
 
 // =========================================================
